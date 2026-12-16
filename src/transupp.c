@@ -27,6 +27,66 @@
 #include "jpegapicomp.h"
 #include <ctype.h>              /* to declare isdigit() */
 
+#if (defined(__SSE2__) || defined(_M_X64) || \
+     (defined(_M_IX86_FP) && _M_IX86_FP >= 2)) && !defined(_M_ARM64EC)
+#include <emmintrin.h>
+#define TRANSPOSE_SSE2
+#endif
+
+
+/* Transpose one coefficient block: dst[j][i] = src[i][j], negated when
+ * (neg_odd_rows && i is odd) != (neg_odd_cols && j is odd).
+ */
+
+LOCAL(void)
+transpose_block(JCOEFPTR dst, JCOEFPTR src, int neg_odd_rows,
+                int neg_odd_cols)
+{
+#ifdef TRANSPOSE_SSE2
+  __m128i colmask = neg_odd_cols ?
+    _mm_set_epi16(-1, 0, -1, 0, -1, 0, -1, 0) : _mm_setzero_si128();
+  __m128i oddmask = neg_odd_rows ?
+    _mm_xor_si128(colmask, _mm_set1_epi16(-1)) : colmask;
+  __m128i r[8], a[8], b[8];
+  int i;
+
+  /* Negating x is (x ^ m) - m with m = -1, as -x wraps in a JCOEF. */
+  for (i = 0; i < DCTSIZE; i++) {
+    __m128i m = (i & 1) ? oddmask : colmask;
+    __m128i x = _mm_loadu_si128((const __m128i *)(src + i * DCTSIZE));
+    r[i] = _mm_sub_epi16(_mm_xor_si128(x, m), m);
+  }
+  for (i = 0; i < 4; i++) {
+    a[2 * i] = _mm_unpacklo_epi16(r[2 * i], r[2 * i + 1]);
+    a[2 * i + 1] = _mm_unpackhi_epi16(r[2 * i], r[2 * i + 1]);
+  }
+  b[0] = _mm_unpacklo_epi32(a[0], a[2]);
+  b[1] = _mm_unpackhi_epi32(a[0], a[2]);
+  b[2] = _mm_unpacklo_epi32(a[1], a[3]);
+  b[3] = _mm_unpackhi_epi32(a[1], a[3]);
+  b[4] = _mm_unpacklo_epi32(a[4], a[6]);
+  b[5] = _mm_unpackhi_epi32(a[4], a[6]);
+  b[6] = _mm_unpacklo_epi32(a[5], a[7]);
+  b[7] = _mm_unpackhi_epi32(a[5], a[7]);
+  for (i = 0; i < 4; i++) {
+    _mm_storeu_si128((__m128i *)(dst + (2 * i) * DCTSIZE),
+                     _mm_unpacklo_epi64(b[i], b[i + 4]));
+    _mm_storeu_si128((__m128i *)(dst + (2 * i + 1) * DCTSIZE),
+                     _mm_unpackhi_epi64(b[i], b[i + 4]));
+  }
+#else
+  int i, j;
+
+  for (i = 0; i < DCTSIZE; i++)
+    for (j = 0; j < DCTSIZE; j++) {
+      if (((neg_odd_rows & i) ^ (neg_odd_cols & j)) & 1)
+        dst[j * DCTSIZE + i] = -src[i * DCTSIZE + j];
+      else
+        dst[j * DCTSIZE + i] = src[i * DCTSIZE + j];
+    }
+#endif
+}
+
 
 #if JPEG_LIB_VERSION >= 70
 #define dstinfo_min_DCT_h_scaled_size  dstinfo->min_DCT_h_scaled_size
@@ -1000,7 +1060,7 @@ do_transpose(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
 /* Transpose source into destination */
 {
   JDIMENSION dst_blk_x, dst_blk_y, x_crop_blocks, y_crop_blocks;
-  int ci, i, j, offset_x, offset_y;
+  int ci, offset_x, offset_y;
   JBLOCKARRAY src_buffer, dst_buffer;
   JCOEFPTR src_ptr, dst_ptr;
   jpeg_component_info *compptr;
@@ -1030,9 +1090,7 @@ do_transpose(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
             dst_ptr = dst_buffer[offset_y][dst_blk_x + offset_x];
             src_ptr =
               src_buffer[offset_x][dst_blk_y + offset_y + y_crop_blocks];
-            for (i = 0; i < DCTSIZE; i++)
-              for (j = 0; j < DCTSIZE; j++)
-                dst_ptr[j * DCTSIZE + i] = src_ptr[i * DCTSIZE + j];
+            transpose_block(dst_ptr, src_ptr, 0, 0);
           }
         }
       }
@@ -1054,7 +1112,7 @@ do_rot_90(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
 {
   JDIMENSION MCU_cols, comp_width, dst_blk_x, dst_blk_y;
   JDIMENSION x_crop_blocks, y_crop_blocks;
-  int ci, i, j, offset_x, offset_y;
+  int ci, offset_x, offset_y;
   JBLOCKARRAY src_buffer, dst_buffer;
   JCOEFPTR src_ptr, dst_ptr;
   jpeg_component_info *compptr;
@@ -1099,20 +1157,12 @@ do_rot_90(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
               /* Block is within the mirrorable area. */
               src_ptr = src_buffer[compptr->h_samp_factor - offset_x - 1]
                 [dst_blk_y + offset_y + y_crop_blocks];
-              for (i = 0; i < DCTSIZE; i++) {
-                for (j = 0; j < DCTSIZE; j++)
-                  dst_ptr[j * DCTSIZE + i] = src_ptr[i * DCTSIZE + j];
-                i++;
-                for (j = 0; j < DCTSIZE; j++)
-                  dst_ptr[j * DCTSIZE + i] = -src_ptr[i * DCTSIZE + j];
-              }
+              transpose_block(dst_ptr, src_ptr, 1, 0);
             } else {
               /* Edge blocks are transposed but not mirrored. */
               src_ptr = src_buffer[offset_x]
                 [dst_blk_y + offset_y + y_crop_blocks];
-              for (i = 0; i < DCTSIZE; i++)
-                for (j = 0; j < DCTSIZE; j++)
-                  dst_ptr[j * DCTSIZE + i] = src_ptr[i * DCTSIZE + j];
+              transpose_block(dst_ptr, src_ptr, 0, 0);
             }
           }
         }
@@ -1135,7 +1185,7 @@ do_rot_270(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
 {
   JDIMENSION MCU_rows, comp_height, dst_blk_x, dst_blk_y;
   JDIMENSION x_crop_blocks, y_crop_blocks;
-  int ci, i, j, offset_x, offset_y;
+  int ci, offset_x, offset_y;
   JBLOCKARRAY src_buffer, dst_buffer;
   JCOEFPTR src_ptr, dst_ptr;
   jpeg_component_info *compptr;
@@ -1170,20 +1220,12 @@ do_rot_270(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
               /* Block is within the mirrorable area. */
               src_ptr = src_buffer[offset_x]
                 [comp_height - y_crop_blocks - dst_blk_y - offset_y - 1];
-              for (i = 0; i < DCTSIZE; i++) {
-                for (j = 0; j < DCTSIZE; j++) {
-                  dst_ptr[j * DCTSIZE + i] = src_ptr[i * DCTSIZE + j];
-                  j++;
-                  dst_ptr[j * DCTSIZE + i] = -src_ptr[i * DCTSIZE + j];
-                }
-              }
+              transpose_block(dst_ptr, src_ptr, 0, 1);
             } else {
               /* Edge blocks are transposed but not mirrored. */
               src_ptr = src_buffer[offset_x]
                 [dst_blk_y + offset_y + y_crop_blocks];
-              for (i = 0; i < DCTSIZE; i++)
-                for (j = 0; j < DCTSIZE; j++)
-                  dst_ptr[j * DCTSIZE + i] = src_ptr[i * DCTSIZE + j];
+              transpose_block(dst_ptr, src_ptr, 0, 0);
             }
           }
         }
@@ -1382,7 +1424,7 @@ do_transverse(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
 {
   JDIMENSION MCU_cols, MCU_rows, comp_width, comp_height, dst_blk_x, dst_blk_y;
   JDIMENSION x_crop_blocks, y_crop_blocks;
-  int ci, i, j, offset_x, offset_y;
+  int ci, offset_x, offset_y;
   JBLOCKARRAY src_buffer, dst_buffer;
   JCOEFPTR src_ptr, dst_ptr;
   jpeg_component_info *compptr;
@@ -1426,50 +1468,24 @@ do_transverse(j_decompress_ptr srcinfo, j_compress_ptr dstinfo,
                 /* Block is within the mirrorable area. */
                 src_ptr = src_buffer[compptr->h_samp_factor - offset_x - 1]
                   [comp_height - y_crop_blocks - dst_blk_y - offset_y - 1];
-                for (i = 0; i < DCTSIZE; i++) {
-                  for (j = 0; j < DCTSIZE; j++) {
-                    dst_ptr[j * DCTSIZE + i] = src_ptr[i * DCTSIZE + j];
-                    j++;
-                    dst_ptr[j * DCTSIZE + i] = -src_ptr[i * DCTSIZE + j];
-                  }
-                  i++;
-                  for (j = 0; j < DCTSIZE; j++) {
-                    dst_ptr[j * DCTSIZE + i] = -src_ptr[i * DCTSIZE + j];
-                    j++;
-                    dst_ptr[j * DCTSIZE + i] = src_ptr[i * DCTSIZE + j];
-                  }
-                }
+                transpose_block(dst_ptr, src_ptr, 1, 1);
               } else {
                 /* Right-edge blocks are mirrored in y only */
                 src_ptr = src_buffer[offset_x]
                   [comp_height - y_crop_blocks - dst_blk_y - offset_y - 1];
-                for (i = 0; i < DCTSIZE; i++) {
-                  for (j = 0; j < DCTSIZE; j++) {
-                    dst_ptr[j * DCTSIZE + i] = src_ptr[i * DCTSIZE + j];
-                    j++;
-                    dst_ptr[j * DCTSIZE + i] = -src_ptr[i * DCTSIZE + j];
-                  }
-                }
+                transpose_block(dst_ptr, src_ptr, 0, 1);
               }
             } else {
               if (x_crop_blocks + dst_blk_x < comp_width) {
                 /* Bottom-edge blocks are mirrored in x only */
                 src_ptr = src_buffer[compptr->h_samp_factor - offset_x - 1]
                   [dst_blk_y + offset_y + y_crop_blocks];
-                for (i = 0; i < DCTSIZE; i++) {
-                  for (j = 0; j < DCTSIZE; j++)
-                    dst_ptr[j * DCTSIZE + i] = src_ptr[i * DCTSIZE + j];
-                  i++;
-                  for (j = 0; j < DCTSIZE; j++)
-                    dst_ptr[j * DCTSIZE + i] = -src_ptr[i * DCTSIZE + j];
-                }
+                transpose_block(dst_ptr, src_ptr, 1, 0);
               } else {
                 /* At lower right corner, just transpose, no mirroring */
                 src_ptr = src_buffer[offset_x]
                   [dst_blk_y + offset_y + y_crop_blocks];
-                for (i = 0; i < DCTSIZE; i++)
-                  for (j = 0; j < DCTSIZE; j++)
-                    dst_ptr[j * DCTSIZE + i] = src_ptr[i * DCTSIZE + j];
+                transpose_block(dst_ptr, src_ptr, 0, 0);
               }
             }
           }
