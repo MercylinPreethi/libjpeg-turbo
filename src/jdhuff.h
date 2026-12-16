@@ -23,6 +23,7 @@
 /* Derived data constructed for each Huffman table */
 
 #define HUFF_LOOKAHEAD  8       /* # of bits of lookahead */
+#define HUFF_AC_FAST_BITS  10   /* # of bits indexing the AC fast table */
 
 typedef struct {
   /* Basic tables: (element [0] of each array is unused) */
@@ -48,6 +49,16 @@ typedef struct {
    * symbol.
    */
   int lookup[1 << HUFF_LOOKAHEAD];
+
+  /* AC fast table, used by the sequential decoder: indexed by the next
+   * HUFF_AC_FAST_BITS bits of the input data stream.  A nonzero entry means
+   * that the next Huffman code and the value bits that follow it fit in those
+   * bits and that the value is not empty.  The lower 8 bits of the entry
+   * contain the total number of bits (code + value), the next 4 bits contain
+   * the run length, and the upper 16 bits contain the sign-extended
+   * coefficient.  Entries are zero for DC tables.
+   */
+  int ac_fast[1 << HUFF_AC_FAST_BITS];
 } d_derived_tbl;
 
 /* Expand a Huffman table definition into the derived format */

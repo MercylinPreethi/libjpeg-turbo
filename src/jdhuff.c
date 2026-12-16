@@ -245,6 +245,34 @@ jpeg_make_d_derived_tbl(j_decompress_ptr cinfo, boolean isDC, int tblno,
     }
   }
 
+  /* Compute the AC fast table: for each AC code whose length plus its number
+   * of value bits is at most HUFF_AC_FAST_BITS, fill in all the entries that
+   * correspond to bit sequences starting with that code, with the run length,
+   * the total number of bits, and the coefficient that HUFF_EXTEND() would
+   * produce from the value bits.
+   */
+  memset(dtbl->ac_fast, 0, sizeof(dtbl->ac_fast));
+  if (!isDC) {
+    p = 0;
+    for (l = 1; l <= HUFF_AC_FAST_BITS; l++) {
+      for (i = 1; i <= (int)htbl->bits[l]; i++, p++) {
+        int r = htbl->huffval[p] >> 4, s = htbl->huffval[p] & 15;
+
+        if (s == 0 || l + s > HUFF_AC_FAST_BITS)
+          continue;
+        lookbits = huffcode[p] << (HUFF_AC_FAST_BITS - l);
+        for (ctr = 0; ctr < (1 << (HUFF_AC_FAST_BITS - l)); ctr++) {
+          int x = ctr >> (HUFF_AC_FAST_BITS - l - s);
+          int v = x < (1 << (s - 1)) ? x - (1 << s) + 1 : x;
+
+          dtbl->ac_fast[lookbits + ctr] =
+            (int)(((unsigned int)v << 16) | ((unsigned int)r << 8) |
+                  (unsigned int)(l + s));
+        }
+      }
+    }
+  }
+
   /* Validate symbols as being reasonable.
    * For AC tables, we make no check, but accept all byte values 0..255.
    * For DC tables, we require the symbols to be in range 0..15 in lossy mode
@@ -701,6 +729,18 @@ decode_mcu_fast(j_decompress_ptr cinfo, JBLOCKROW *MCU_data)
     if (entropy->ac_needed[blkn] && block) {
 
       for (k = 1; k < DCTSIZE2; k++) {
+        /* Common case: the code and its value bits fit in HUFF_AC_FAST_BITS
+         * bits, so one lookup gives the run length and the coefficient.
+         */
+        FILL_BIT_BUFFER_FAST
+        s = actbl->ac_fast[PEEK_BITS(HUFF_AC_FAST_BITS)];
+        if (s) {
+          DROP_BITS(s & 0xFF);
+          k += (s >> 8) & 15;
+          (*block)[jpeg_natural_order[k]] = (JCOEF)(s >> 16);
+          continue;
+        }
+
         HUFF_DECODE_FAST(s, l, actbl);
         r = s >> 4;
         s &= 15;
